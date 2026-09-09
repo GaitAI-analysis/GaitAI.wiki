@@ -6,6 +6,87 @@
 
 ---
 
+## System Architecture
+
+One view of the complete production flow (solid lines) plus the build-time knowledge pipeline and the optional future provider branch (dashed lines).
+
+```mermaid
+flowchart TB
+
+    subgraph BUILD["BUILD-TIME KNOWLEDGE PIPELINE"]
+        SRC["GaitAI public source content<br/>Products · Research · Insights · Publications · Labs · Policies"]
+        BUILD1["scripts/build-knowledge.mjs"]
+        PUBLIC["public/ask/knowledge.json<br/>canonical generated knowledge<br/>(browser retrieval corpus)"]
+        BUILD2["worker/scripts/build-corpus.mjs"]
+        WORKERCORPUS["worker/src/generated/knowledge.json<br/>canonical Worker corpus"]
+
+        SRC --> BUILD1
+        BUILD1 --> PUBLIC
+        PUBLIC -->|"same canonical source"| BUILD2
+        BUILD2 --> WORKERCORPUS
+    end
+
+    subgraph CLIENT["CLIENT / GAITAI.IN"]
+        USER["Visitor asks<br/>Who is Anubha?"]
+        UI["Ask GaitAI UI"]
+
+        subgraph RETRIEVAL["RETRIEVAL (browser-side, deterministic)"]
+            RETRIEVE["Deterministic retrieval<br/>src/lib/ask/retrieval.ts"]
+            SELECT["Top relevant records<br/>selectedRecordIds only - no record text"]
+        end
+
+        USER --> UI
+        UI --> RETRIEVE
+        RETRIEVE --> SELECT
+    end
+
+    PUBLIC -->|"loaded by the browser"| RETRIEVE
+
+    subgraph EDGE["CLOUDFLARE WORKER / TRUST BOUNDARY"]
+        API["/api/ask"]
+        VALIDATE["Request validation"]
+        LIMIT["Rate limiting / budget controls"]
+        GROUND["Canonical grounding<br/>resolveRecords()<br/>unknown IDs discarded"]
+        PROMPT["buildMessages()<br/>question + trusted GaitAI evidence"]
+        ROUTER["Provider Router"]
+
+        API --> VALIDATE
+        VALIDATE --> LIMIT
+        LIMIT --> GROUND
+        GROUND --> PROMPT
+        PROMPT --> ROUTER
+    end
+
+    SELECT -->|"question + selectedRecordIds<br/>(IDs only, untrusted)"| API
+    WORKERCORPUS -->|"resolve IDs against canonical records"| GROUND
+
+    subgraph PROVIDERS["LLM PROVIDER"]
+        WORKERS["Cloudflare Workers AI<br/>CURRENT VERIFIED PROVIDER"]
+        LLAMA["@cf/meta/llama-3.2-3b-instruct"]
+        OLLAMA["Oracle Ollama<br/>future primary - not deployed"]
+        FUTURE["Future fallback providers"]
+
+        WORKERS --> LLAMA
+    end
+
+    ROUTER --> WORKERS
+    ROUTER -. future .-> OLLAMA
+    ROUTER -. future .-> FUTURE
+
+    LLAMA --> ANSWER["Grounded generated answer"]
+    ANSWER --> SOURCES["Canonical source titles + URLs<br/>from corpus metadata, never from the LLM"]
+    SOURCES --> UI
+```
+
+How to read the diagram:
+
+- **Solid lines** are the current implemented production flow. **Dashed lines** are future/optional providers; Oracle Ollama is not deployed today.
+- **Trust boundary:** the browser sends **record IDs**, never trusted record text. The Worker resolves those IDs against its own canonical `worker/src/generated/knowledge.json` and discards unknown IDs, so client-side text can never become GaitAI evidence.
+- **One canonical knowledge source:** `scripts/build-knowledge.mjs` generates `public/ask/knowledge.json`; the browser retrieval corpus loads it directly and `worker/scripts/build-corpus.mjs` derives the Worker corpus from the same file.
+- **Sources** returned to the UI come from canonical corpus metadata, not from the model.
+
+---
+
 ## 1. Why this work was needed
 
 Ask GaitAI needs to answer both general questions and GaitAI-specific questions.
